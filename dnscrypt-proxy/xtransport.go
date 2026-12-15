@@ -80,6 +80,9 @@ type AltSupport struct {
 }
 
 type XTransport struct {
+	// transportMu guards the two transports, which resetConnections swaps
+	// while queries are running; a query uses the pair it started with.
+	transportMu              sync.RWMutex
 	transport                *http.Transport
 	h3Transport              *http3.Transport
 	keepAlive                time.Duration
@@ -102,6 +105,8 @@ type XTransport struct {
 	tlsClientCreds           DOHClientCreds
 	keyLogWriter             io.Writer
 	markResolver             *fwmarkResolver
+	// loaded by rebuildTransport, reused by resetConnections
+	tlsClientConfig *tls.Config
 }
 
 func NewXTransport() *XTransport {
@@ -280,77 +285,52 @@ func (xTransport *XTransport) loadCachedIPs(host string) (ips []net.IP, expired 
 	return ips, expired, updating
 }
 
+func (xTransport *XTransport) transports() (*http.Transport, *http3.Transport) {
+	xTransport.transportMu.RLock()
+	defer xTransport.transportMu.RUnlock()
+	return xTransport.transport, xTransport.h3Transport
+}
+
+// resetConnections makes every later query dial a new connection, so that it
+// carries the current fwmark. A query already running finishes on the
+// connection it has; that connection is then never reused, and is closed once
+// such a query has had time to finish, which drain allows. It reuses the TLS settings loaded at
+// startup, so it never reads a file or fails.
+func (xTransport *XTransport) resetConnections(drain time.Duration) {
+	oldTransport, oldH3Transport := xTransport.swapTransports(xTransport.newTransports())
+	// HTTP/2 counts a request as active until its body is read, so its idle
+	// connections can go now; HTTP/3 does not, so its connections wait
+	closeIdleConnections(oldTransport, nil)
+	time.AfterFunc(drain, func() {
+		closeIdleConnections(oldTransport, oldH3Transport)
+	})
+}
+
+// rebuildTransport loads the TLS settings and replaces both transports. It runs
+// while the configuration is loaded: a TLS file that cannot be used is fatal.
 func (xTransport *XTransport) rebuildTransport() {
-	dlog.Debug("Rebuilding transport")
-	if xTransport.transport != nil {
-		xTransport.transport.CloseIdleConnections()
-	}
-	if xTransport.h3Transport != nil {
-		xTransport.h3Transport.CloseIdleConnections()
-	}
-	timeout := xTransport.timeout
-	transport := &http.Transport{
-		DisableKeepAlives:      false,
-		DisableCompression:     true,
-		MaxIdleConns:           DefaultMaxIdleConns,
-		IdleConnTimeout:        DefaultIdleConnTimeout,
-		ResponseHeaderTimeout:  timeout,
-		ExpectContinueTimeout:  timeout,
-		MaxResponseHeaderBytes: 4096,
-		DialContext: func(ctx context.Context, network, addrStr string) (net.Conn, error) {
-			host, port := ExtractHostAndPort(addrStr, stamps.DefaultPort)
-			formatEndpoint := func(ip net.IP) string {
-				if ip != nil {
-					if ipv4 := ip.To4(); ipv4 != nil {
-						return ipv4.String() + ":" + strconv.Itoa(port)
-					}
-					return "[" + ip.String() + "]:" + strconv.Itoa(port)
-				}
-				if parsed := ParseIP(host); parsed != nil && parsed.To4() == nil {
-					return "[" + parsed.String() + "]:" + strconv.Itoa(port)
-				}
-				return host + ":" + strconv.Itoa(port)
-			}
+	xTransport.tlsClientConfig = xTransport.loadTLSClientConfig()
+	closeIdleConnections(xTransport.swapTransports(xTransport.newTransports()))
+}
 
-			cachedIPs, _, _ := xTransport.loadCachedIPs(host)
-			targets := make([]string, 0, len(cachedIPs))
-			for _, ip := range cachedIPs {
-				targets = append(targets, formatEndpoint(ip))
-			}
-			if len(targets) == 0 {
-				dlog.Debugf("[%s] IP address was not cached in DialContext", host)
-				targets = append(targets, formatEndpoint(nil))
-			}
+func (xTransport *XTransport) swapTransports(transport *http.Transport, h3Transport *http3.Transport) (*http.Transport, *http3.Transport) {
+	xTransport.transportMu.Lock()
+	defer xTransport.transportMu.Unlock()
+	oldTransport, oldH3Transport := xTransport.transport, xTransport.h3Transport
+	xTransport.transport, xTransport.h3Transport = transport, h3Transport
+	return oldTransport, oldH3Transport
+}
 
-			dial := func(address string) (net.Conn, error) {
-				if xTransport.proxyDialer == nil {
-					dialer := &net.Dialer{Timeout: timeout, KeepAlive: xTransport.keepAlive, DualStack: true}
-					if xTransport.markResolver != nil {
-						dialer.Control = dialerControlForMark(xTransport.markResolver)
-					}
-					return dialer.DialContext(ctx, network, address)
-				}
-				return (*xTransport.proxyDialer).Dial(network, address)
-			}
-
-			var lastErr error
-			for idx, target := range targets {
-				conn, err := dial(target)
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-				if idx < len(targets)-1 {
-					dlog.Debugf("Dial attempt using [%s] failed: %v", target, err)
-				}
-			}
-			return nil, lastErr
-		},
+func closeIdleConnections(transport *http.Transport, h3Transport *http3.Transport) {
+	if transport != nil {
+		transport.CloseIdleConnections()
 	}
-	if xTransport.httpProxyFunction != nil {
-		transport.Proxy = xTransport.httpProxyFunction
+	if h3Transport != nil {
+		h3Transport.CloseIdleConnections()
 	}
+}
 
+func (xTransport *XTransport) loadTLSClientConfig() *tls.Config {
 	clientCreds := xTransport.tlsClientCreds
 
 	// ServerName must stay empty: crypto/tls and quic-go both derive SNI from the
@@ -423,12 +403,82 @@ func (xTransport *XTransport) rebuildTransport() {
 			}
 		}
 	}
-	transport.TLSClientConfig = &tlsClientConfig
+	return &tlsClientConfig
+}
+
+func (xTransport *XTransport) newTransports() (*http.Transport, *http3.Transport) {
+	dlog.Debug("Rebuilding transport")
+	timeout := xTransport.timeout
+	transport := &http.Transport{
+		DisableKeepAlives:      false,
+		DisableCompression:     true,
+		MaxIdleConns:           DefaultMaxIdleConns,
+		IdleConnTimeout:        DefaultIdleConnTimeout,
+		ResponseHeaderTimeout:  timeout,
+		ExpectContinueTimeout:  timeout,
+		MaxResponseHeaderBytes: 4096,
+		DialContext: func(ctx context.Context, network, addrStr string) (net.Conn, error) {
+			host, port := ExtractHostAndPort(addrStr, stamps.DefaultPort)
+			formatEndpoint := func(ip net.IP) string {
+				if ip != nil {
+					if ipv4 := ip.To4(); ipv4 != nil {
+						return ipv4.String() + ":" + strconv.Itoa(port)
+					}
+					return "[" + ip.String() + "]:" + strconv.Itoa(port)
+				}
+				if parsed := ParseIP(host); parsed != nil && parsed.To4() == nil {
+					return "[" + parsed.String() + "]:" + strconv.Itoa(port)
+				}
+				return host + ":" + strconv.Itoa(port)
+			}
+
+			cachedIPs, _, _ := xTransport.loadCachedIPs(host)
+			targets := make([]string, 0, len(cachedIPs))
+			for _, ip := range cachedIPs {
+				targets = append(targets, formatEndpoint(ip))
+			}
+			if len(targets) == 0 {
+				dlog.Debugf("[%s] IP address was not cached in DialContext", host)
+				targets = append(targets, formatEndpoint(nil))
+			}
+
+			dial := func(address string) (net.Conn, error) {
+				if xTransport.proxyDialer == nil {
+					dialer := &net.Dialer{Timeout: timeout, KeepAlive: xTransport.keepAlive, DualStack: true}
+					if xTransport.markResolver != nil {
+						dialer.Control = dialerControlForMark(xTransport.markResolver)
+					}
+					return dialer.DialContext(ctx, network, address)
+				}
+				return (*xTransport.proxyDialer).Dial(network, address)
+			}
+
+			var lastErr error
+			for idx, target := range targets {
+				conn, err := dial(target)
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+				if idx < len(targets)-1 {
+					dlog.Debugf("Dial attempt using [%s] failed: %v", target, err)
+				}
+			}
+			return nil, lastErr
+		},
+	}
+	if xTransport.httpProxyFunction != nil {
+		transport.Proxy = xTransport.httpProxyFunction
+	}
+
+	// ConfigureTransports adds to NextProtos, so each transport gets its own copy
+	tlsClientConfig := xTransport.tlsClientConfig.Clone()
+	transport.TLSClientConfig = tlsClientConfig
 	if http2Transport, _ := http2.ConfigureTransports(transport); http2Transport != nil {
 		http2Transport.ReadIdleTimeout = timeout
 		http2Transport.AllowHTTP = false
 	}
-	xTransport.transport = transport
+	var h3Transport *http3.Transport
 	if xTransport.http3 {
 		dial := func(ctx context.Context, addrStr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
 			dlog.Debugf("Dialing for H3: [%v]", addrStr)
@@ -508,9 +558,10 @@ func (xTransport *XTransport) rebuildTransport() {
 			}
 			return nil, lastErr
 		}
-		h3Transport := &http3.Transport{DisableCompression: true, TLSClientConfig: &tlsClientConfig, Dial: dial}
-		xTransport.h3Transport = h3Transport
+		h3Transport = &http3.Transport{DisableCompression: true, TLSClientConfig: tlsClientConfig, Dial: dial}
 	}
+
+	return transport, h3Transport
 }
 
 func (xTransport *XTransport) resolveUsingSystem(host string, returnIPv4, returnIPv6 bool) ([]net.IP, time.Duration, error) {
@@ -729,33 +780,7 @@ func (xTransport *XTransport) Fetch(
 	if timeout <= 0 {
 		timeout = xTransport.timeout
 	}
-	client := http.Client{
-		Transport: xTransport.transport,
-		Timeout:   timeout,
-	}
 	host, port := ExtractHostAndPort(url.Host, 443)
-	hasAltSupport := false
-	http3Suppressed := false
-
-	if xTransport.h3Transport != nil {
-		altPort, found, negative := xTransport.loadAltSupport(url.Host)
-		http3Suppressed = negative
-		if xTransport.http3Probe {
-			if !negative {
-				client.Transport = xTransport.h3Transport
-				dlog.Debugf("Probing HTTP/3 transport for [%s]", url.Host)
-			} else {
-				dlog.Debugf("Skipping HTTP/3 probe for [%s] - previously failed", url.Host)
-			}
-		} else {
-			// Otherwise use traditional Alt-Svc detection
-			hasAltSupport = found && !negative
-			if hasAltSupport && altPort > 0 && int(altPort) == port {
-				client.Transport = xTransport.h3Transport
-				dlog.Debugf("Using HTTP/3 transport for [%s]", url.Host)
-			}
-		}
-	}
 	header := map[string][]string{"User-Agent": {"dnscrypt-proxy"}}
 	if len(accept) > 0 {
 		header["Accept"] = []string{accept}
@@ -782,6 +807,35 @@ func (xTransport *XTransport) Fetch(
 		)
 		return nil, 0, nil, 0, err
 	}
+	// taken after the blocking resolution above, so that a reset meanwhile is
+	// not missed: a request uses the transports current when it is sent
+	transport, h3Transport := xTransport.transports()
+	client := http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+	}
+	hasAltSupport := false
+	http3Suppressed := false
+
+	if h3Transport != nil {
+		altPort, found, negative := xTransport.loadAltSupport(url.Host)
+		http3Suppressed = negative
+		if xTransport.http3Probe {
+			if !negative {
+				client.Transport = h3Transport
+				dlog.Debugf("Probing HTTP/3 transport for [%s]", url.Host)
+			} else {
+				dlog.Debugf("Skipping HTTP/3 probe for [%s] - previously failed", url.Host)
+			}
+		} else {
+			// Otherwise use traditional Alt-Svc detection
+			hasAltSupport = found && !negative
+			if hasAltSupport && altPort > 0 && int(altPort) == port {
+				client.Transport = h3Transport
+				dlog.Debugf("Using HTTP/3 transport for [%s]", url.Host)
+			}
+		}
+	}
 	if compress && body == nil {
 		header["Accept-Encoding"] = []string{"gzip"}
 	}
@@ -801,7 +855,7 @@ func (xTransport *XTransport) Fetch(
 
 	// Handle HTTP/3 error case - fallback to HTTP/2 when HTTP/3 fails
 	h3ProbeFailed := false
-	if err != nil && client.Transport == xTransport.h3Transport {
+	if err != nil && client.Transport == h3Transport {
 		if xTransport.http3Probe {
 			// A probe is only an optimistic guess at HTTP/3 support, so the
 			// negative-cache decision is deferred until the HTTP/2 fallback below
@@ -816,7 +870,7 @@ func (xTransport *XTransport) Fetch(
 		}
 
 		// Retry with HTTP/2
-		client.Transport = xTransport.transport
+		client.Transport = transport
 		if body != nil {
 			req.Body = io.NopCloser(bytes.NewReader(*body))
 		}
@@ -833,7 +887,7 @@ func (xTransport *XTransport) Fetch(
 		}
 	} else {
 		dlog.Debugf("HTTP client error: [%v] - closing idle connections", err)
-		xTransport.transport.CloseIdleConnections()
+		transport.CloseIdleConnections()
 	}
 	statusCode := 503
 	if resp != nil {
@@ -844,7 +898,7 @@ func (xTransport *XTransport) Fetch(
 		dlog.Debugf("[%s]: [%s]", req.URL, err)
 		return nil, statusCode, nil, rtt, err
 	}
-	if xTransport.h3Transport != nil && !hasAltSupport {
+	if h3Transport != nil && !hasAltSupport {
 		// In probe mode nothing rewrites the entry between the negative-cache read
 		// above and here, so reuse it rather than locking and looking it up again.
 		skipAltSvcParsing := xTransport.http3Probe && http3Suppressed
