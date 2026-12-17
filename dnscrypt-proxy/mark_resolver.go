@@ -107,6 +107,9 @@ type fwmarkResolver struct {
 	mu      sync.RWMutex
 	cached  uint32
 	fetched time.Time
+	// how many lookups found a mark different from the one before, so that
+	// a change and its reversal between two looks are still seen as changes
+	changes uint64
 }
 
 func newFWMarkResolverWithReader(reader keyReader, key string) *fwmarkResolver {
@@ -138,6 +141,11 @@ func (r *fwmarkResolver) fwmark() uint32 {
 	if r.fresh() {
 		return r.cached
 	}
+	return r.refreshLocked()
+}
+
+// refreshLocked looks the mark up and records it; r.mu must be held.
+func (r *fwmarkResolver) refreshLocked() uint32 {
 	// A failure is cached like a success: an unreachable Redis would otherwise
 	// be hit once per dial, and the mark is unknown either way.
 	mark, err := r.lookup()
@@ -159,9 +167,22 @@ func (r *fwmarkResolver) fwmark() uint32 {
 			dlog.Noticef("The fwmark for DoH queries changed from %d to %d", r.cached, mark)
 		}
 	}
+	if !r.fetched.IsZero() && mark != r.cached {
+		r.changes++
+	}
 	r.cached = mark
 	r.fetched = r.now()
 	return mark
+}
+
+// lookupAndChanges looks the mark up whether or not the cached one is due, and
+// returns it with the number of changes seen so far. The watch calls it on its
+// own schedule, which a cache entry refreshed by a dial in between must not
+// stretch.
+func (r *fwmarkResolver) lookupAndChanges() (uint32, uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.refreshLocked(), r.changes
 }
 
 func (r *fwmarkResolver) lookup() (uint32, error) {

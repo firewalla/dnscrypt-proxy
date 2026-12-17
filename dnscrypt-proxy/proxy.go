@@ -297,6 +297,8 @@ func (proxy *Proxy) StartProxy() {
 		}
 	}
 
+	proxy.startFWMarkWatch()
+
 	// Initialize and start the monitoring UI if enabled
 	if proxy.monitoringUI.Enabled {
 		dlog.Noticef("Initializing monitoring UI")

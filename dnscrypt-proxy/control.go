@@ -25,6 +25,8 @@ import (
 //
 //	flush <name>              drop <name> for the common record types
 //	flush_type <name> <type>  drop <name> for one record type
+//	reset                     drop the whole cache and re-dial the upstreams,
+//	                          as a change of the outgoing fwmark does
 //
 // The same is available from the command line, against the proxy that runs
 // with the given configuration file:
@@ -75,7 +77,7 @@ func (proxy *Proxy) startControl(path string) error {
 			case slots <- struct{}{}:
 				go func() {
 					defer func() { <-slots }()
-					handleControlConn(conn)
+					proxy.handleControlConn(conn)
 				}()
 			default:
 				conn.Close()
@@ -119,12 +121,16 @@ func listenControl(path string) (net.Listener, error) {
 	return listener, nil
 }
 
-func handleControlConn(conn net.Conn) {
+func (proxy *Proxy) handleControlConn(conn net.Conn) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(controlReadTimeout))
 	reply, err := readControlLine(conn)
 	if err == nil {
-		reply = runControlCommand(reply)
+		if reply == "reset" {
+			reply = fmt.Sprintf("ok %d", proxy.resetUpstream())
+		} else {
+			reply = runControlCommand(reply)
+		}
 	} else if errors.Is(err, errControlLineTooLong) {
 		reply = "error line too long"
 	} else {
@@ -247,6 +253,8 @@ var flushGuard cacheFlushGuard
 type cacheFlushGuard struct {
 	mu        sync.RWMutex
 	flushedAt map[[32]byte]time.Time
+	// when the whole cache was last dropped; it fences every key at once
+	allFlushedAt time.Time
 }
 
 // set by tests to pause a store between the check and the insert
@@ -258,6 +266,9 @@ func (g *cacheFlushGuard) insert(key [32]byte, requestStart time.Time, response 
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	if flushed, ok := g.flushedAt[key]; ok && !requestStart.After(flushed) {
+		return false
+	}
+	if !requestStart.After(g.allFlushedAt) {
 		return false
 	}
 	if testHookBeforeCacheInsert != nil {
@@ -295,8 +306,23 @@ func (g *cacheFlushGuard) flush(keys [][32]byte) int {
 	return removed
 }
 
+// flushAll empties the cache and fences every key, the way flush does for a
+// few. Returns the number of entries removed.
+func (g *cacheFlushGuard) flushAll() int {
+	if cachedResponses == nil {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	removed := cachedResponses.Len()
+	cachedResponses.Clear()
+	g.allFlushedAt = time.Now()
+	return removed
+}
+
 func (g *cacheFlushGuard) reset() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.flushedAt = nil
+	g.allFlushedAt = time.Time{}
 }
